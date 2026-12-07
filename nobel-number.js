@@ -115,7 +115,8 @@ export function createSearch({ laureates, laureateIds, coauthors, fetchImpl = fe
       if (page * 200 >= d.meta.count) break; page++;
     }
     const sizes = new Map(); for (const w of parent.keys()) { const r = find(w); sizes.set(r, (sizes.get(r) || 0) + 1); }
-    const g = { has: w => parent.has(w), group: w => (parent.has(w) ? find(w) : null), sizes };
+    let main = null, ms = 0; for (const [r, n] of sizes) if (n > ms) { ms = n; main = r; }
+    const g = { has: w => parent.has(w), group: w => (parent.has(w) ? find(w) : null), sizes, main };
     graphs.set(id, g); return g;
   }
   // Is `id` the same person on some paper in A and some paper in B?
@@ -127,8 +128,31 @@ export function createSearch({ laureates, laureateIds, coauthors, fetchImpl = fe
   // Is `id` on paper set A the main person behind their profile (the largest group)?
   async function mainPerson(id, A) {
     const g = await scholarGraph(id);
-    let best = null, bs = 0; for (const [r, n] of g.sizes) if (n > bs) { bs = n; best = r; }
-    return A.some(a => g.group(a) === best);
+    return A.some(a => g.group(a) === g.main);
+  }
+
+  // The people behind one profile, as groups of their papers (see scholarGraph). The largest group is the main person.
+  // Groups of 1 or 2 papers are marked small: they may be stray papers of someone already listed, or a namesake
+  // with few papers, such as a co-author on one or two papers.
+  async function identities(id) {
+    const g = await scholarGraph(id);
+    const groups = new Map();
+    for (const w of W.values()) {
+      if (!g.has(w.id) || !w.authors.has(id)) continue;
+      const r = g.group(w.id);
+      if (!groups.has(r)) groups.set(r, []);
+      groups.get(r).push(w);
+    }
+    const out = [];
+    for (const [r, ws] of groups) {
+      const years = ws.map(w => w.year).filter(Boolean);
+      const inst = new Map();
+      for (const w of ws) for (const i of w.authors.get(id).inst) inst.set(i.name, (inst.get(i.name) || 0) + 1);
+      const top = [...inst].sort((a, b) => b[1] - a[1]).slice(0, 2).map(x => x[0]);
+      out.push({ key: r, main: r === g.main, small: ws.length < 3 && r !== g.main, papers: ws.length, from: Math.min(...years), to: Math.max(...years), institution: top.join(' · '),
+        title: ws.slice().sort((a, b) => (b.year || 0) - (a.year || 0))[0].title });
+    }
+    return out.sort((a, b) => b.main - a.main || a.small - b.small || (a.small ? b.to - a.to : b.papers - a.papers)).slice(0, 40);
   }
 
   const weight = e => { let n = 0; for (const v of e.links.values()) n += v.length; return n; };
@@ -154,8 +178,8 @@ export function createSearch({ laureates, laureateIds, coauthors, fetchImpl = fe
   const shared = (rings, people, i) => rings[i + 1].get(people[i + 1]).links.get(people[i]) || [];
 
   async function verify(rings, people, li, tableWork) {
-    // returns null if fine, or a reason string naming the person whose identity doesn't hold up
-    if (!(await mainPerson(people[0], shared(rings, people, 0)))) return rings[0].get(people[0]).name;
+    // returns null if fine, or a reason string naming the person whose identity doesn't hold up.
+    // The searched person needs no check here: ring 1 holds only the papers of the person chosen (see nobelNumber).
     for (let i = 1; i < people.length; i++) {
       const A = shared(rings, people, i - 1);
       const B = i < people.length - 1 ? shared(rings, people, i) : (tableWork ? [tableWork] : null);
@@ -170,10 +194,17 @@ export function createSearch({ laureates, laureateIds, coauthors, fetchImpl = fe
     return null;
   }
 
-  async function nobelNumber(person, { maxDepth = 4 } = {}) {
+  // identity: which person on the profile to search (a key from identities()); by default the main person.
+  async function nobelNumber(person, { maxDepth = 4, identity = null } = {}) {
     requests = 0;
     const me = { id: person.id, name: person.name };
     if (laureateHits(me.id).length) return { number: 0, paths: laureateHits(me.id).map(li => ({ laureate: li, steps: [] })), requests };
+    // An OpenAlex profile can mix papers of several people who share a name. Search one of them only, so that two
+    // co-authors of the same paper never come out more than one step apart because one of them was scored as a namesake.
+    const g = await scholarGraph(me.id);
+    const who = identity ?? g.main;
+    const mine = w => { const r = g.group(w); return r === who || (r === null && who === g.main); }; // unread papers: main person
+    const people = await identities(me.id);
     const rings = [new Map([[me.id, { name: me.name, links: new Map() }]])];
     const seen = new Set([me.id]);
     const rejected = [];
@@ -187,10 +218,14 @@ export function createSearch({ laureates, laureateIds, coauthors, fetchImpl = fe
         const frontier = lvl === 1 ? prev : prev.sort((a, b) => weight(rings[lvl - 1].get(b)) - weight(rings[lvl - 1].get(a))).slice(0, lvl === 2 ? 400 : 600);
         onProgress(lvl === 1 ? 'Reading your papers…' : `Reading the papers of ${frontier.length.toLocaleString()} co-authors…`);
         const ring = await coauthorsOf(frontier, { maxPagesPerBatch: lvl === 1 ? 10 : lvl === 2 ? 6 : 2, label: `Ring ${lvl}: ` });
+        if (lvl === 1) for (const [k, e] of [...ring]) {
+          const ws = (e.links.get(me.id) || []).filter(mine);
+          if (ws.length) e.links.set(me.id, ws); else ring.delete(k);
+        }
         for (const k of [...ring.keys()]) if (seen.has(k)) ring.delete(k);
         for (const k of ring.keys()) seen.add(k);
         rings.push(ring); searched += ring.size;
-        if (!ring.size) return { number: null, paths: [], requests, searched, rejected };
+        if (!ring.size) return { number: null, paths: [], requests, searched, rejected, identity: who, identities: people };
       }
 
       // candidates at distance d
@@ -213,9 +248,9 @@ export function createSearch({ laureates, laureateIds, coauthors, fetchImpl = fe
           if (checks >= 30) break;
         }
       }
-      if (found.size) return finish(d, [...found.values()], rings, rejected, cands.length);
+      if (found.size) return { ...(await finish(d, [...found.values()], rings, rejected, cands.length)), identity: who, identities: people };
     }
-    return { number: null, paths: [], requests, searched, rejected };
+    return { number: null, paths: [], requests, searched, rejected, identity: who, identities: people };
   }
 
   function instOn(workId, personId) {
@@ -246,5 +281,8 @@ export function createSearch({ laureates, laureateIds, coauthors, fetchImpl = fe
     return { number: n, paths, requests, totalLaureates: paths.length, rejected, candidates };
   }
 
-  return { findAuthors, nobelNumber };
+    // Which person on a profile (an identities() key) wrote a given paper, or null if the paper isn't on the profile.
+  async function identityOf(id, workId) { return (await scholarGraph(id)).group(workId); }
+
+  return { findAuthors, nobelNumber, identities, identityOf };
 }
