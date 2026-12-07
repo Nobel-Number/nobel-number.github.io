@@ -236,6 +236,12 @@ h2 { font: 700 28px/1.15 var(--body); margin: 0; letter-spacing: -.02em; text-wr
 .other[aria-pressed="true"] { border-color: var(--gold); box-shadow: inset 0 0 0 1px var(--gold) }
 .other b { font-weight: 700 }
 .other .via { font-size: 12.5px; color: var(--muted) }
+.who { display: grid; gap: 8px; font-size: 14px; max-width: 62ch }
+.who p { margin: 0; color: var(--muted) }
+.who p b { color: var(--ink) }
+.who .alts { display: grid; gap: 6px }
+.who .other { padding: 9px 13px }
+.who summary { cursor: pointer; color: var(--muted); margin-bottom: 6px }
 
 
 
@@ -312,6 +318,7 @@ footer .inner { display: flex; justify-content: space-between; gap: 12px; flex-w
           <div class="stat topic"><b id="p-topic">–</b><span>Main topic</span></div>
         </div>
         <p class="summary" id="sum"></p>
+        <div class="who" id="who" hidden></div>
         <span class="tag" id="sample-tag" style="justify-self:start">Example profile</span>
       </div>
       <div class="card medal-card">
@@ -724,12 +731,32 @@ function netFigs(res) {
   netKick();
 }
 
+// Some OpenAlex profiles mix the papers of several people who share a name. Say which one this result is for,
+// and let the reader switch to another, so that co-authors of one paper get numbers that agree.
+const idLabel = x => [x.institution || 'No affiliation listed', x.from === x.to ? `${x.from}` : `${x.from}–${x.to}`, `${x.papers} paper${x.papers > 1 ? 's' : ''}`].join(' · ');
+function whoBox(res, person) {
+  const ids = res.identities || [];
+  const cur = ids.find(x => x.key === res.identity);
+  if (ids.length < 2 || !cur) { $('who').hidden = true; return; }
+  $('who').hidden = false;
+  if (!cur.main && cur.institution) $('p-aff').textContent = cur.institution;
+  const alt = x => `<button class="other" type="button" data-key="${esc(x.key)}"><b>${esc(idLabel(x))}</b><span class="via">e.g. “${esc(x.title || '')}”</span></button>`;
+  const big = ids.filter(x => x !== cur && !x.small), small = ids.filter(x => x !== cur && x.small);
+  const list = xs => `<div class="alts">${xs.map(alt).join('')}</div>`;
+  $('who').innerHTML = big.length
+    ? `<p>This OpenAlex profile has groups of papers that share no co-authors or affiliations, which often means different people named ${esc(person.name)}. This result is for <b>${esc(idLabel(cur))}</b>. Not you? Pick the papers that are yours:</p>
+      ${list(big)}${small.length ? `<details><summary>${small.length} smaller group${small.length > 1 ? 's' : ''} of 1 or 2 papers, newest first</summary>${list(small)}</details>` : ''}`
+    : `<details><summary>This result is for <b>${esc(idLabel(cur))}</b>. ${small.length} small group${small.length > 1 ? 's' : ''} of papers on this profile ${small.length > 1 ? "don't" : "doesn't"} link to the rest. If those are yours and the others aren't, pick yours.</summary>${list(small)}</details>`;
+}
+$('who').addEventListener('click', e => { const b = e.target.closest('.other'); if (b && current) run(current.person, b.dataset.key); });
+
 function render(res, person, isSample, pick = 0) {
   current = { res, person, isSample };
   profile(person);
   $('res-sec').hidden = false;
   $('sample-tag').hidden = !isSample;
   const n = res.number;
+  whoBox(res, person);
   $('medal').innerHTML = medalSVG(n);
   $('scale').innerHTML = RUNGS.map((r, k) => `<div class="rung ${(n === null ? 5 : n) === k ? 'on' : ''}"><b>${k === 5 ? '5+' : k}</b><span>${r}</span></div>`).join('');
   if (n === null) {
@@ -791,11 +818,11 @@ $('share-copy').addEventListener('click', async () => {
   catch { $('share-copy').textContent = 'Copy failed. Select and copy: ' + shareText; }
 });
 
-async function run(person) {
+async function run(person, identity = null) {
   $('cands').hidden = true; $('go').disabled = true;
   try {
     setStatus(`Tracing co-authors of ${person.name}…`);
-    const res = await search.nobelNumber(person);
+    const res = await search.nobelNumber(person, { identity });
     render(res, person, false);
     setStatus(`Done · ${res.requests} OpenAlex requests`);
   } catch (e) { setStatus(friendly(e), true); console.error(e); }
